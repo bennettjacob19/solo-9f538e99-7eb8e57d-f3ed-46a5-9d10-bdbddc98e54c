@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 
 from flask import Flask, jsonify, redirect, render_template, request, url_for
 
+from .check import CheckController
 from .db import LEVELS, DbError, LogRecord, LogStore
 from .slim import SlimController
 
@@ -31,7 +32,7 @@ def _fmt_ts(value: float | None) -> str:
     return datetime.fromtimestamp(float(value), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def create_app(store: LogStore | str | None = None, slim: SlimController | None = None) -> Flask:
+def create_app(store: LogStore | str | None = None, slim: SlimController | None = None, check: CheckController | None = None) -> Flask:
     if isinstance(store, str):
         store = LogStore(store)
     if store is None:
@@ -39,6 +40,10 @@ def create_app(store: LogStore | str | None = None, slim: SlimController | None 
         store = LogStore(data_dir)
     if slim is None:
         slim = SlimController(store)
+    if check is None:
+        # LOGOPS_CHECK_SLOW_MS: demo/test knob that paces the background scan
+        # so "swap while a check is running" is observable.  Never set in prod.
+        check = CheckController(store, slow_ms=float(os.environ.get("LOGOPS_CHECK_SLOW_MS", "0") or 0))
     # Fault-injection hook used by the crash-recovery self test: a real process
     # exits hard (no cleanup) at the named phase.  Never set in production.
     fault_at = os.environ.get("LOGOPS_FAULT_AT")
@@ -62,6 +67,7 @@ def create_app(store: LogStore | str | None = None, slim: SlimController | None 
     def index():
         stats = store.stats()
         status = slim.status()
+        check_status = check.status()
         q = request.args.get("q", "").strip()
         level = request.args.get("level", "").strip() or None
         try:
@@ -75,6 +81,7 @@ def create_app(store: LogStore | str | None = None, slim: SlimController | None 
             "index.html",
             stats=stats,
             status=status,
+            check=check_status,
             rows=rows,
             total=total,
             q=q,
@@ -174,7 +181,31 @@ def create_app(store: LogStore | str | None = None, slim: SlimController | None 
 
     @app.get("/api/stats")
     def api_stats():
-        return jsonify({"stats": store.stats(), "slim": slim.status()})
+        # Cheap and scan-free: the integrity check only runs on demand and its
+        # status is reported from memory.
+        return jsonify({"stats": store.stats(), "slim": slim.status(), "check": check.status()})
+
+    @app.post("/check/start")
+    def check_start():
+        """Form endpoint (no-JS fallback): start a background quick_check."""
+        try:
+            check.start()
+        except DbError as exc:
+            return render_template("slim_failed.html", error=str(exc)), 409
+        return redirect(url_for("index"))
+
+    @app.post("/api/check")
+    def api_check_start():
+        """Start an on-demand background integrity check of the active file."""
+        try:
+            status = check.start()
+        except DbError as exc:
+            return jsonify({"error": str(exc)}), 409
+        return jsonify(status), 202
+
+    @app.get("/api/check")
+    def api_check_status():
+        return jsonify(check.status())
 
     @app.post("/api/slim")
     def api_slim_start():

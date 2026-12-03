@@ -117,6 +117,69 @@
 
 <section class="panel">
   <div class="panel-head">
+    <h2>完整性检查（quick_check，后台按需发起）</h2>
+    {% if check.running %}
+      <span class="badge phase-snapshot">检查中</span>
+    {% elif check.current %}
+      <span class="badge phase-{{ 'done' if check.current.result == 'ok' else 'failed' }}">{{ check.current.result }}</span>
+    {% else %}
+      <span class="badge">未检查</span>
+    {% endif %}
+  </div>
+
+  {% if check.previous %}
+    {% if check.previous.outcome == 'cancelled' %}
+      <div class="banner warn">换库前发起的检查已<strong>中途取消</strong>（针对旧库，结论不计入当前库）。</div>
+    {% elif check.previous.outcome == 'completed' %}
+      <div class="banner info">
+        换库前发起的检查已{{ '随后完成' if check.previous.when == 'after_swap' else '在换库前完成' }}：结论
+        <span class="mono">{{ check.previous.result }}</span>{% if check.previous.detail %}（{{ check.previous.detail }}）{% endif %}，
+        结束于 {{ fmt_ts(check.previous.finished_at) }} —— 针对旧库，不计入当前库。
+      </div>
+    {% elif check.previous.outcome == 'running' %}
+      <div class="banner info">换库前发起的检查仍在扫描旧库文件，其结论不会计入当前库。</div>
+    {% elif check.previous.outcome == 'error' %}
+      <div class="banner warn">换库前发起的检查出错：{{ check.previous.error }}（针对旧库）。</div>
+    {% endif %}
+  {% endif %}
+
+  {% if check.run and check.run.status == 'running' %}
+    <div class="banner info">
+      检查进行中：开始于 {{ fmt_ts(check.run.started_at) }}{% if not check.run.for_current_file %}（正在扫描的是换库前的旧文件）{% endif %}。
+      期间查询、追加与即时统计照常。
+    </div>
+  {% elif check.run and check.run.status == 'error' and check.run.for_current_file %}
+    <div class="banner error">检查出错：{{ check.run.error }}</div>
+  {% elif check.run and check.run.status == 'cancelled' and check.run.for_current_file %}
+    <div class="banner warn">上次检查已取消，可重新发起。</div>
+  {% endif %}
+
+  {% if check.current %}
+    <dl class="metrics">
+      <div><dt>当前库结论</dt><dd>{{ 'ok（未发现损坏）' if check.current.result == 'ok' else check.current.result }}</dd></div>
+      {% if check.current.detail %}<div><dt>详情</dt><dd>{{ check.current.detail }}</dd></div>{% endif %}
+      <div><dt>开始</dt><dd>{{ fmt_ts(check.current.started_at) }}</dd></div>
+      <div><dt>结束</dt><dd>{{ fmt_ts(check.current.finished_at) }}</dd></div>
+      <div><dt>耗时</dt><dd>{{ '%.3f'|format(check.current.duration_seconds or 0) }} s</dd></div>
+    </dl>
+  {% elif not check.running %}
+    <p class="muted">当前生效库还没有按需检查结论。启动时与瘦身换库前后的校验照常自动进行；这里只显示值班员手动发起的扫描。</p>
+  {% endif %}
+
+  <div class="actions">
+    <form method="post" action="{{ url_for('check_start') }}">
+      <button class="primary" type="submit" {% if check.running and check.run.for_current_file %}disabled{% endif %}>
+        {% if check.running %}立即检查新库（取消旧检查）
+        {% elif check.current %}重新检查当前库
+        {% else %}开始检查{% endif %}
+      </button>
+    </form>
+  </div>
+  <p class="muted small">后台执行 PRAGMA quick_check，不再随页面加载或 /api/stats 自动运行；换库不会等待检查结束，旧库结论不会计入新库。</p>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
     <h2>日志查询</h2>
     <span class="muted">共 {{ total }} 条</span>
   </div>
@@ -169,7 +232,9 @@
   <div class="panel-head"><h2>接口</h2></div>
   <pre>POST /api/logs   {"records":[{"request_id":"r-1","level":"INFO","message":"..."}]}
 GET  /api/logs?q=&level=&limit=&offset=&request_id=
-GET  /api/stats
+GET  /api/stats        （即时统计，不含完整性扫描；附检查状态）
+POST /api/check        发起后台 quick_check（旧库检查在跑时会先取消）
+GET  /api/check        检查状态 / 当前库结论 / 旧库检查去向
 POST /api/slim   {"auto_vacuum":"INCREMENTAL","pause_before_swap":false,"resume":true}
 POST /api/slim/pause | /api/slim/continue
 GET  /api/slim</pre>

@@ -197,6 +197,11 @@ class LogStore:
         self._active_readers = 0
         self._exclusive = False
 
+        # Hooks fired by install_active() right after the atomic rename, e.g.
+        # the background integrity-check controller re-filing its result as
+        # belonging to the replaced file.  Must be fast and non-blocking.
+        self._replace_hooks: list[Any] = []
+
         self._cleanup_orphans()
         self._ensure_active()
 
@@ -423,6 +428,13 @@ class LogStore:
         return {"count": int(row["n"]), "max_id": int(row["mx"])}
 
     def stats(self) -> dict[str, Any]:
+        """Live, cheap statistics: no whole-database scans.
+
+        ``PRAGMA quick_check`` deliberately does *not* run here.  This is on
+        the dashboard / ``GET /api/stats`` path and must stay fast even on a
+        large database; integrity scans are started on demand from the ops
+        page and run in the background (see ``logops.check``).
+        """
         path = self.active_path
         out: dict[str, Any] = {"active_db": path, "read_error": None}
         try:
@@ -436,7 +448,6 @@ class LogStore:
                     out["journal_mode"] = conn.execute("PRAGMA journal_mode").fetchone()[0]
                     out["auto_vacuum"] = int(conn.execute("PRAGMA auto_vacuum").fetchone()[0])
                     out["schema_version"] = _user_version(conn)
-                    out["integrity"] = conn.execute("PRAGMA quick_check").fetchone()[0]
         except sqlite3.Error as exc:  # keep the dashboard alive
             out["read_error"] = f"{type(exc).__name__}: {exc}"
         out["last_error"] = self._last_error
@@ -492,11 +503,21 @@ class LogStore:
             self._gate.notify_all()
 
     def checkpoint_and_close_writer(self) -> None:
-        """Checkpoint + close the old writer so its WAL is folded into the file."""
+        """Checkpoint + close the old writer so its WAL is folded into the file.
+
+        A background ``quick_check`` may be mid-scan on this file, holding a
+        read transaction for minutes.  ``wal_checkpoint(TRUNCATE)`` waits for
+        such readers, so give it only a token busy timeout: the cutover must
+        never stall on an operator-initiated scan.  Frames left behind are
+        discarded with the old file by :meth:`install_active` (the ``.next``
+        build already contains every committed row), and the scan keeps
+        reading the old inode through its open descriptors.
+        """
         with self._state_lock:
             conn = self._writer_conn
             if conn is not None:
                 with contextlib.suppress(sqlite3.Error):
+                    conn.execute("PRAGMA busy_timeout=250")
                     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 conn.close()
             self._writer_conn = None
@@ -512,6 +533,12 @@ class LogStore:
         with self._state_lock:
             if self._writer_conn is None:
                 self.open_writer()
+
+    def on_active_replaced(self, hook: Any) -> None:
+        """Register a callback fired after a successful atomic swap of the
+        active file.  Called from the maintenance thread with no store locks
+        held; exceptions are swallowed so a hook can never break a cutover."""
+        self._replace_hooks.append(hook)
 
     def install_active(self, next_path: str) -> dict[str, Any]:
         """Atomically replace the active file with a fully built ``next_path``.
@@ -532,6 +559,11 @@ class LogStore:
                 os.remove(next_path + suffix)
         os.replace(next_path, self.active_path)
         _fsync_dir(self.data_dir)
+        # The rename is the commit point: from here on, results describing the
+        # old file (e.g. an in-flight background quick_check) are stale.
+        for hook in self._replace_hooks:
+            with contextlib.suppress(Exception):
+                hook()
         self.open_writer()
         after = file_usage(self.active_path)
         return {"before": before, "after": after, "freed_bytes": max(0, before["total"] - after["total"])}

@@ -9,6 +9,9 @@ services:
       LOGOPS_DATA_DIR: /data
       LOGOPS_SEED_DB: /opt/logops/seed/logs.db
       LOGOPS_PORT: "8080"
+      # 演示/测试开关：后台 quick_check 每个进度 tick 睡眠的毫秒数，让
+      # 「检查还没扫完就换库」可以现场观察。生产保持 "0"。
+      LOGOPS_CHECK_SLOW_MS: "0"
     volumes:
       # Named volume: the slimmed DB, WAL and journals survive `docker compose down`.
       - logops-data:/data

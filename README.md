@@ -26,6 +26,9 @@ LOGOPS_DATA_DIR=$PWD/data LOGOPS_SEED_DB=$PWD/sample/logs.db python3 scripts/ent
 
 * **磁盘占用**：主库、`-wal`、`-shm`、`-journal`、临时文件分别列字节数，以及合计；并显示
   `page_count × page_size`、`freelist_count`、`journal_mode`、`auto_vacuum`、行数与最大 id。
+  统计接口是**即时**的：不再附带全库扫描。
+* **完整性检查（quick_check）**：值班员从运维页**按需发起**，后台线程扫描，页面显示检查状态、
+  结论与结束时间；扫描期间查日志、追加、读统计照常。换库不等检查结束；旧库结论不计入新库。
 * **发起瘦身**：可选 `INCREMENTAL` / `FULL` / `NONE` 的新库布局；可勾选「换库前暂停」。
 * **暂停 / 继续**：暂停发生在**新库已备好、尚未换库**的时刻。暂停期间查询与追加照常走旧库；
   只有真正「继续」后的补增量 + 换库阶段会有一次毫秒级写入停顿。
@@ -61,16 +64,42 @@ verify     quick_check + 行数复核 → 记录释放的字节
 * **换库失败不影响服务**：`_run` 的异常路径会重开 writer、解除停写，旧库继续可用；
   日志里 `failed` + `resumable=true`，可直接重试。
 
+## 完整性检查（quick_check）的设计
+
+`PRAGMA quick_check` 要扫全库。它曾经在 `LogStore.stats()` 里执行——也就是每次打开运维页、
+每次 `GET /api/stats` 都扫一遍，库越大，值班员越刷新越慢。现在：
+
+* **移出热路径**：`stats()` / `GET /api/stats` / 日志查询页不再做任何全库扫描；
+  启动时（`_ensure_active`）和瘦身换库前后（`_swap` / `_verify`）的校验**保持不变**。
+* **按需后台扫描**：`POST /check/start`（运维页按钮）或 `POST /api/check` 发起，
+  后台线程用独立的只读连接扫描，**不经过读写闸门**，因此查询、追加、统计都不受影响，
+  换库也永远不会等它。状态、结论、结束时间见 `GET /api/check` 和运维页面板。
+* **结论跟着文件走**：结论按生效库的 inode 记录在 `check-state.json`。生效文件没换掉
+  （包括重启、checkpoint、追加），旧结论保留并继续展示；一旦 `os.replace` 换库成功，
+  旧结论立即归档为「旧库结论」，**不计入新库**，页面提示值班员可立即检查新库。
+* **检查横跨换库**：换库瞬间仍在扫描的检查，通过已打开的文件描述符继续读旧 inode
+  （POSIX 语义），换库不受它影响。扫描结束后页面标明旧检查是**随后完成**（after_swap）
+  还是**中途取消**；此时点「立即检查新库」会先取消旧扫描再对新库发起检查。
+* **换库不被拖住**：`checkpoint_and_close_writer` 只等 250ms 让 WAL 落盘，
+  长时间读事务（如扫描）占着 WAL 时直接放弃折叠——旧文件随即被删除，折叠本就不必要；
+  新库 `.next` 已包含全部已确认行，数据安全不受影响。
+
+演示/测试开关：`LOGOPS_CHECK_SLOW_MS=<毫秒>` 让后台扫描每个进度 tick 睡眠指定毫秒，
+便于现场观察「检查没扫完就换库」。生产保持 `0`。
+
 ## 实测
 
 ```
 $ python3 -m unittest discover -s tests -v
-Ran 13 tests ... OK
+Ran 25 tests ... OK
 ```
 
 覆盖：幂等追加、批量中部分重复、统计文件、WAL checkpoint 收缩、瘦身后空闲页归零与文件变小、
 暂停期间查询+追加、id/自增序列跨换库连续、崩溃在 snapshot 后 / catch-up 后 / rename 后、
-注入失败后重试、8 写线程 × 400 条 + 4 读线程跨换库（3200 条确认写入，0 丢失 0 重复）。
+注入失败后重试、8 写线程 × 400 条 + 4 读线程跨换库（3200 条确认写入，0 丢失 0 重复）；
+完整性检查：统计接口不再含扫描、后台检查完成并跨重启保留、损坏库检出 failed、
+启动校验拒绝坏库、重复发起返回冲突、**慢检查期间换库照常完成**（门控扫描确定性复现）、
+旧库结果「随后完成 / 中途取消」不计入新库、替换失败后旧结论保留、Web 端点与页面渲染。
 
 真实进程级中断（`SIGKILL` 等价）用 `LOGOPS_FAULT_AT=<phase>` 启动服务复现：进程以 42 退出，
 重启后状态如下：
@@ -83,12 +112,25 @@ Ran 13 tests ... OK
 样例库瘦身实测：`3,051,520 B → 438,272 B`（约 2.9 MiB → 428 KiB），`freelist_count` 635 → 0，
 `auto_vacuum` 0 → 2，`journal_mode` 保持 `wal`；换库停写约 1–30 ms（取决于并发写入量）。
 
+完整性检查现场实测（3.08 万行 / 约 10 MiB 库，`LOGOPS_CHECK_SLOW_MS=50` 放慢扫描到约 11.6 s）：
+
+* 扫描期间 `GET /`、`POST /api/logs`、`GET /api/stats` 均为毫秒级响应；
+* 扫描进行中发起瘦身：`snapshot → done` 正常完成，**换库没有等扫描**；
+  换库后 `/api/check` 显示旧扫描 `running → completed(after_swap)`，`current=null`（不计入新库）；
+* 立即对新库发起检查：`ok`，`for_current_file=true`；
+* 换库前暂停 → 破坏 `.next` → 继续：瘦身 `failed`（`新库 quick_check 未通过`），
+  **旧结论原样保留**，服务正常；`resume=false` 重试后 `done`；
+* 重启服务（未换库）：结论从 `check-state.json` 恢复，继续展示；
+* 停服后破坏生效库：进程启动即 `DbError: active database failed quick_check`，拒绝上线。
+
 ## 接口
 
 ```
 POST /api/logs                     {"records":[{"request_id":"r-1","level":"INFO","message":"..."}]}
 GET  /api/logs?q=&level=&limit=&offset=&request_id=
-GET  /api/stats
+GET  /api/stats                    即时统计（不含扫描），附 slim/check 状态
+POST /api/check                    发起后台 quick_check；旧库扫描在跑时先取消再查新库
+GET  /api/check                    检查状态 / 当前库结论 / 旧库检查去向
 GET  /api/slim
 POST /api/slim                     {"auto_vacuum":"INCREMENTAL","pause_before_swap":false,"resume":true}
 POST /api/slim/pause | /api/slim/continue
@@ -107,5 +149,15 @@ GET  /healthz
 * **暂停只在换库前**：`snapshot` 阶段不接受暂停（它本来就不阻塞读写，且中断会产生半成品）。
 * **磁盘余量**：重建期间新旧两个文件同时存在，需要约 2× 库大小 + WAL 的空间，未做预检查。
 * **认证**：运维页无登录，默认只适合内网/反代后使用；上线前应加鉴权。
+* **检查去向只在内存**：旧库检查的「随后完成 / 中途取消」去向是会话内状态，重启后不再展示
+  （旧文件已不存在，结论本就无意义）；跨重启只保留「未换库时的最近结论」。
+* **检查依赖 POSIX 语义**：横跨换库的扫描靠「已打开 fd 继续读旧 inode」成立，
+  仅限 Linux/Unix 部署（compose 镜像满足）；Windows 上删除使用中的文件会失败。
+* **关机不停检查**：进程退出时若有扫描在跑，`stop()` 的 WAL 折叠最多等 15 s；
+  容器场景由 daemon 线程随进程退出，无额外影响。
+* **`.next` 损坏后的重试**：若瘦身因「新库 quick_check 未通过」失败，页面上的重试默认
+  `resume=true` 会复用同一个坏文件而再次失败；需用 `POST /api/slim {"resume": false}`
+  重新快照。后续可让失败后的重试自动丢弃损坏的 `.next`。
 * **未在真实 Docker 里跑**：当前环境没有 Docker，`Dockerfile` / compose 只做了静态校验；
+  上述现场实测是在宿主机用同一入口 `scripts/entrypoint.py`（waitress）完成的。
   发布前请在目标机 `docker compose up --build` 跑一遍上面的两个故障注入场景。
